@@ -1,6 +1,8 @@
 import math
 import numpy as np
 
+from grid_utils import clearance_map, inflate_disc
+
 # Nav2 DWB (Dynamic Window Approach) Local Controller
 # Converts global reference path and obstacle map into optimal velocity commands (v, omega)
 # under robot velocity and acceleration limits.
@@ -36,6 +38,8 @@ class DWBLocalPlanner:
         w_align=14.0,
         w_speed=4.0,
         w_risk=0.0,
+        static_clearance_margin_m=0.30,
+        w_clearance=10.0,
         cruise_speed_mps=None,
     ):
         self.grid = np.array(grid)
@@ -69,6 +73,8 @@ class DWBLocalPlanner:
         self.w_align = float(w_align)
         self.w_speed = float(w_speed)
         self.w_risk = float(w_risk)  # Level 3 prediction critic weight (0.0 = plain DWB)
+        self.static_clearance_margin_m = float(static_clearance_margin_m)
+        self.w_clearance = float(w_clearance)
         self.cruise_speed_mps = (
             None if cruise_speed_mps is None else float(cruise_speed_mps)
         )
@@ -79,6 +85,7 @@ class DWBLocalPlanner:
         # Inflation mask for footprint collision checks
         self.inflation_px = int(math.ceil(self.robot_radius / self.res))
         self.blocked = self._compute_inflated_grid()
+        self.clearance_grid = clearance_map(self.grid, self.res)
 
     def _world_to_grid(self, x_m, y_m):
         gx = int((x_m - self.origin_x) / self.res)
@@ -92,14 +99,7 @@ class DWBLocalPlanner:
             is_obs = (self.grid < 128)
 
         r = self.inflation_px
-        blocked = np.copy(is_obs)
-        obs_y, obs_x = np.where(is_obs)
-        for dy in range(-r, r + 1):
-            for dx in range(-r, r + 1):
-                if dx * dx + dy * dy <= r * r:
-                    ny = np.clip(obs_y + dy, 0, self.map_h - 1)
-                    nx = np.clip(obs_x + dx, 0, self.map_w - 1)
-                    blocked[ny, nx] = True
+        blocked = inflate_disc(is_obs, r)
         return blocked
 
     def _compute_dynamic_window(self, current_v, current_w, dt):
@@ -111,6 +111,15 @@ class DWBLocalPlanner:
         w_max = min(self.max_vel_theta, current_w + self.acc_lim_theta * dt)
 
         return v_min, v_max, w_min, w_max
+
+    def _clearance_cost(self, xs, ys):
+        """Mean shortfall of each rollout below the static clearance margin."""
+        if self.w_clearance <= 0.0 or self.static_clearance_margin_m <= 0.0:
+            return np.zeros(len(xs), dtype=float)
+        gxs = np.clip(((xs - self.origin_x) / self.res).astype(np.int32), 0, self.map_w - 1)
+        gys = np.clip(((ys - self.origin_y) / self.res).astype(np.int32), 0, self.map_h - 1)
+        deficit = np.clip(self.static_clearance_margin_m - self.clearance_grid[gys, gxs], 0.0, None)
+        return np.mean(deficit, axis=1)
 
     def compute_velocity_commands(self, current_pose, current_vel, global_path, dt=0.1, last_waypoint_idx=0):
         """
@@ -135,7 +144,7 @@ class DWBLocalPlanner:
         v_min, v_max, w_min, w_max = self._compute_dynamic_window(curr_v, curr_w, dt)
 
         # Monotonic path waypoint tracking: search forward window around last_waypoint_idx
-        search_start = max(0, last_waypoint_idx - 2)
+        search_start = max(0, last_waypoint_idx - 12)
         search_end = min(len(global_path), search_start + 40)
         sub_path = global_path[search_start:search_end]
         path_arr = np.array(sub_path)
@@ -144,22 +153,22 @@ class DWBLocalPlanner:
         sub_idx = int(np.argmin(dists))
         closest_idx = search_start + sub_idx
 
-        # Lookahead: ~0.4m ahead along the path
+        # LOOKAHEAD: 0.4m ahead along the path
         lookahead_idx = min(len(global_path) - 1, closest_idx + 4)
         target_pt = global_path[lookahead_idx]
 
-        # Target heading: direction from current position toward lookahead waypoint
+        # TARGET HEADING: direction from current position toward lookahead waypoint
         target_heading = math.atan2(target_pt[1] - y, target_pt[0] - x)
         heading_err = abs(math.atan2(math.sin(target_heading - th), math.cos(target_heading - th)))
 
         # Use one shared cruise speed for a fair A* / RRT comparison. The
-        # robot turns in place until it is aligned enough to drive safely.
+        #  robot turns in place until it is aligned enough to drive safely.
         if self.cruise_speed_mps is not None:
             v_cand = np.array([
                 self.cruise_speed_mps if heading_err <= 0.35 else 0.0
             ])
         else:
-            # Heading governor: scale max forward speed if pointed away from path.
+            # HEADING GOVERNOR: scale max forward speed if pointed away from path.
             effective_v_max = v_max * max(0.1, math.cos(min(heading_err, math.pi / 2)))
             v_cand = np.linspace(v_min, effective_v_max, self.vx_samples)
         w_cand = np.linspace(w_min, w_max, self.vtheta_samples)
@@ -185,7 +194,7 @@ class DWBLocalPlanner:
         valid_idx = np.where(~collided)[0]
 
         if len(valid_idx) == 0:
-            # Fallback: rotate in place toward path target
+            # FALLBACK: rotate in place toward path target
             heading_err = math.atan2(target_pt[1] - y, target_pt[0] - x) - th
             heading_err = math.atan2(math.sin(heading_err), math.cos(heading_err))
             cmd_w = float(np.clip(heading_err * 1.5, self.min_vel_theta, self.max_vel_theta))
@@ -214,6 +223,7 @@ class DWBLocalPlanner:
             + self.w_goal * goal_dist
             + self.w_align * angle_diff
             + self.w_speed * speed_cost
+            + self.w_clearance * self._clearance_cost(xs[valid_idx], ys[valid_idx])
         )
 
         best_i = valid_idx[np.argmin(costs)]
