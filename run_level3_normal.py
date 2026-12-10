@@ -8,7 +8,7 @@ RUN_LEVEL3_NORMAL ::: LEVEL 3 2X2 BENCHMARK RUNNER AND ANALYSIS
 
 # HOW :
 # 1. Generates scenario scripts, maps, and paired trial jobs
-# 2. Runs single-robot simulations with optional replanning, Gazebo sync, and Brier scoring
+# 2. Runs single-robot simulations with optional replanning, Gazebo sync, live ROS 2 publishing, and Brier scoring
 # 3. Exports CSV/JSON results, trace grid plots, and optional w_risk sweep summaries
 # 4. Computes Wilcoxon, McNemar, bootstrap CIs, and Holm-adjusted p-values
 
@@ -254,11 +254,11 @@ def _pack_result(success, failure_reason, elapsed, path_arr, path, min_clear, er
 # 05. SINGLE-TRIAL SIMULATION RUNNER - - - -
 
 # 05.1 EXECUTE ONE BENCHMARK TRIAL - - -
-def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_rng, max_time=120.0, dt=0.1, w_risk=25.0, replan_time_budget_s=2.0, gz_world=None, record_trace=False):
+def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_rng, max_time=120.0, dt=0.1, w_risk=25.0, replan_time_budget_s=2.0, gz_world=None, record_trace=False, visualizer=None, trial_index=None, trial_mode=None):
     """
     WHY : Simulates a single navigation trial from start to goal or failure under a planner/controller pair
 
-    HOW : Plans initial path, steps unicycle dynamics with periodic stall/blockage replanning and local control, and logs metrics
+    HOW : Plans initial path, publishes the live trial frame, steps unicycle dynamics with periodic stall/blockage replanning and local control, and logs metrics
 
     RETURNS : Packaged dictionary containing trial "metrics" and optional trajectory "trace"
     """
@@ -289,6 +289,11 @@ def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_r
     pose = (sc["start"][0], sc["start"][1], heading)
     vel = (0.0, 0.0)
 
+    # Step 4. Publish the trial layout, planned path, and starting pose to the live visualizer
+    if visualizer:
+        visualizer.publish_scenario(trial_mode, trial_index, planner_name, ctrl_name, sc, path)
+        visualizer.publish_pose(*pose)
+
     wp_idx = 0
     min_clear = float("inf")
     errors = []
@@ -300,7 +305,7 @@ def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_r
     last_replan_t = -5.0
     trace_steps = []
 
-    # Step 4. Step simulation loop up to max_time
+    # Step 5. Step simulation loop up to max_time
     steps = int(round(max_time / dt))
     for step in range(steps):
         elapsed = step * dt
@@ -310,6 +315,9 @@ def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_r
         gt_peds = evaluate_pedestrians(elapsed, scripts=scripts)
         if gz_world:
             move_pedestrians([(p["id"], p["x"], p["y"]) for p in gt_peds], world=gz_world)
+        if visualizer:
+            visualizer.publish_pedestrians(gt_peds)
+            visualizer.publish_pose(*pose)
 
         # Compute minimum clearance across static obstacles and pedestrians
         clear = clearance(x, y, sc["obstacles"])
@@ -331,7 +339,7 @@ def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_r
         if math.dist((x, y), sc["goal"]) <= controller.goal_tolerance:
             return _pack_result(True, "", elapsed, path_arr, path, min_clear, errors, ang_accels, init_lat_ms, replan_latencies_ms, ctrl_times_ms, brier_scores, trace_obj)
 
-        # Step 5. Trigger throttled global replanning if stalled over 5s or blocked ahead
+        # Step 6. Trigger throttled global replanning if stalled over 5s or blocked ahead
         progress_history.append((elapsed, x, y))
         while stall_ref_idx < len(progress_history) and elapsed - progress_history[stall_ref_idx][0] >= 5.0:
             stall_ref_idx += 1
@@ -358,7 +366,7 @@ def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_r
 
         errors.append(float(np.min(np.hypot(path_arr[:, 0] - x, path_arr[:, 1] - y))))
 
-        # Step 6. Compute local control command (and Brier score for MDWB)
+        # Step 7. Compute local control command (and Brier score for MDWB)
         t_ctrl0 = time.perf_counter()
         if ctrl_name == "MDWB":
             obs = noisy_observations_from_gt(gt_peds, obs_rng)
@@ -371,7 +379,7 @@ def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_r
             cmd_v, cmd_w, info = controller.compute_velocity_commands(pose, vel, path, dt=dt, last_waypoint_idx=wp_idx)
         ctrl_times_ms.append((time.perf_counter() - t_ctrl0) * 1000.0)
 
-        # Step 7. Integrate unicycle pose and record angular acceleration
+        # Step 8. Integrate unicycle pose and record angular acceleration
         wp_idx = info.get("waypoint_idx", wp_idx)
         ang_accels.append(abs(cmd_w - curr_w) / dt)
         new_th = th + cmd_w * dt
@@ -380,7 +388,7 @@ def run_single_trial(planner_name, ctrl_name, grid, sc, scripts, rrt_seed, obs_r
         pose = (new_x, new_y, new_th)
         vel = (cmd_v, cmd_w)
 
-    # Step 8. Return timeout failure if max_time elapsed before reaching goal
+    # Step 9. Return timeout failure if max_time elapsed before reaching goal
     trace_obj = {"start": list(sc["start"]), "goal": list(sc["goal"]), "obstacles": sc["obstacles"], "global_path": path, "steps": trace_steps}
     return _pack_result(False, "timeout", max_time, path_arr, path, min_clear, errors, ang_accels, init_lat_ms, replan_latencies_ms, ctrl_times_ms, brier_scores, trace_obj)
 
@@ -395,7 +403,7 @@ def _run_trial_job(job):
     """
     mode, t_idx, p_name, c_name, sc, scripts, rrt_seed, obs_seed, grid, trial_kwargs = job
     obs_rng = random.Random(obs_seed)
-    out = run_single_trial(p_name, c_name, grid, sc, scripts, rrt_seed=rrt_seed, obs_rng=obs_rng, **trial_kwargs)
+    out = run_single_trial(p_name, c_name, grid, sc, scripts, rrt_seed=rrt_seed, obs_rng=obs_rng, trial_index=t_idx, trial_mode=mode, **trial_kwargs)
     res = out["metrics"]
 
     row = {"scenario": mode, "trial": t_idx, "planner": p_name, "controller": c_name, "config": f"{p_name}+{c_name}", "w_risk": float(trial_kwargs.get("w_risk", 0.0)), **res}
@@ -809,9 +817,120 @@ def report_level3_stats(rows, out_dir):
     print(f"[SAVED] Stats: {out_path}")
     return summary
 
-# 08. CLI ENTRYPOINT - - - -
+# 08. OPTIONAL ROS 2 VISUALIZATION PUBLISHER - - - -
 
-# 08.1 RUN BENCHMARK CLI - - -
+# 08.1 CREATE LIVE VISUALIZATION PUBLISHER - - -
+def create_level3_publisher():
+    """
+    WHY : Builds the optional ROS 2 publisher that streams Level 3 trials to navigation_visualizer.py
+
+    HOW : Imports rclpy lazily, defines a Level3Publisher over /level3/visualization, and starts the rclpy context
+
+    RETURNS : Started Level3Publisher instance
+    """
+    try:
+        import rclpy
+        from geometry_msgs.msg import PoseStamped
+        from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+        from std_msgs.msg import String
+
+        class Level3Publisher:
+            """
+            WHY : Serializes each Level 3 trial as scenario, robot pose, and pedestrian JSON frames
+
+            HOW : Publishes on /level3/visualization/{scenario,robot_pose,pedestrians} and spins once per frame
+
+            RETURNS : None
+            """
+
+            def __init__(self):
+                """
+                WHY : Creates the visualization node and its three publishers
+
+                HOW : Keeps the scenario on transient-local QoS so a late visualizer still receives the latest trial
+
+                RETURNS : None
+                """
+                self.node = rclpy.create_node("level3_trial_visualization")
+                scenario_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+                self.scenario_pub = self.node.create_publisher(String, "/level3/visualization/scenario", scenario_qos)
+                self.pose_pub = self.node.create_publisher(PoseStamped, "/level3/visualization/robot_pose", 10)
+                self.pedestrian_pub = self.node.create_publisher(String, "/level3/visualization/pedestrians", 10)
+
+            def publish_scenario(self, mode, trial_index, planner_name, ctrl_name, sc, path):
+                """
+                WHY : Sends the trial arena, start/goal, and current global path to the visualizer
+
+                HOW : Rounds coordinates to 4 decimals and fills only the A* or RRT path slot the trial is using
+
+                RETURNS : None
+                """
+                points = [[round(float(x), 4), round(float(y), 4)] for x, y in (path or [])]
+                start = [round(float(sc["start"][0]), 4), round(float(sc["start"][1]), 4)]
+                goal = [round(float(sc["goal"][0]), 4), round(float(sc["goal"][1]), 4)]
+                message = String()
+                message.data = json.dumps({
+                    "trial": trial_index, "clutter": f"{mode.upper()} | {planner_name}+{ctrl_name}", "arena_half": HALF,
+                    "start": start, "goal": goal, "obstacles": sc["obstacles"],
+                    # WATCH : The visualizer colors the blue A* slot and red RRT slot, so only the active planner fills one
+                    "astar_path": points if planner_name == "AStar" else [], "rrt_path": [] if planner_name == "AStar" else points,
+                }, separators=(",", ":"))
+                self.scenario_pub.publish(message)
+                rclpy.spin_once(self.node, timeout_sec=0.05)
+
+            def publish_pose(self, x, y, yaw):
+                """
+                WHY : Streams the simulated robot pose so the visualizer can draw the live trail
+
+                HOW : Fills a world-frame PoseStamped yaw quaternion and publishes it
+
+                RETURNS : None
+                """
+                message = PoseStamped()
+                message.header.frame_id = "world"
+                message.header.stamp = self.node.get_clock().now().to_msg()
+                message.pose.position.x, message.pose.position.y = float(x), float(y)
+                message.pose.orientation.z = math.sin(yaw / 2)
+                message.pose.orientation.w = math.cos(yaw / 2)
+                self.pose_pub.publish(message)
+                rclpy.spin_once(self.node, timeout_sec=0.0)
+
+            def publish_pedestrians(self, pedestrians):
+                """
+                WHY : Sends the current scripted pedestrian positions so the visualizer draws the moving crowd
+
+                HOW : Serializes id, position, and radius per pedestrian as a JSON frame
+
+                RETURNS : None
+                """
+                message = String()
+                message.data = json.dumps([
+                    {"id": p["id"], "x": round(float(p["x"]), 4), "y": round(float(p["y"]), 4), "radius": round(float(p.get("radius", 0.25)), 4)}
+                    for p in pedestrians or []
+                ], separators=(",", ":"))
+                self.pedestrian_pub.publish(message)
+                rclpy.spin_once(self.node, timeout_sec=0.0)
+
+            def shutdown(self):
+                """
+                WHY : Releases the visualization node once every trial has finished
+
+                HOW : Destroys the node and shuts the rclpy context down while it is still running
+
+                RETURNS : None
+                """
+                self.node.destroy_node()
+                if rclpy.ok():
+                    rclpy.shutdown()
+
+        rclpy.init()
+        return Level3Publisher()
+    except ImportError as exc:
+        raise SystemExit("ROS 2 Python packages are unavailable. Source install/setup.bash first.") from exc
+
+# 09. CLI ENTRYPOINT - - - -
+
+# 09.1 RUN BENCHMARK CLI - - -
 def main():
     """
     WHY : Parses CLI options, executes Level 3 benchmark trials, saves artifacts, and prints summaries
@@ -834,7 +953,13 @@ def main():
     parser.add_argument("--no-traces", action="store_true", help="Skip saving per-step traces and grid plots")
     parser.add_argument("--grid-cols", type=int, default=8, help="Columns per scenario grid PNG")
     parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes (independent trials)")
+    parser.add_argument("--ros2", action="store_true", help="Publish live scenario, pose, and pedestrian updates to level3_visualizer.launch.py.")
     args = parser.parse_args()
+
+    # WATCH : Live publishing needs the trials inside this process, so ROS 2 mode falls back to sequential workers
+    if args.ros2 and args.workers > 1:
+        print("[INFO] --ros2 publishes from this process; running with --workers 1.")
+        args.workers = 1
 
     record_traces = not args.no_traces
     out_dir = Path(args.output_dir)
@@ -842,7 +967,12 @@ def main():
     pgm_path = out_dir / "_level3_2x2_map.pgm"
 
     layout_rng = random.Random(args.seed)
-    trial_kwargs = {"max_time": args.max_time, "w_risk": args.w_risk, "replan_time_budget_s": args.replan_budget_s, "gz_world": args.gz_world, "record_trace": record_traces}
+    visualizer = create_level3_publisher() if args.ros2 else None
+    if visualizer:
+        print("[INFO] Live Level 3 updates are publishing. Start the Python map with "
+              "ros2 launch vehicle_description level3_visualizer.launch.py")
+
+    trial_kwargs = {"max_time": args.max_time, "w_risk": args.w_risk, "replan_time_budget_s": args.replan_budget_s, "gz_world": args.gz_world, "record_trace": record_traces, "visualizer": visualizer}
 
     # Step 2. Build paired scenario maps, pedestrian scripts, and trial jobs
     jobs = []
@@ -939,6 +1069,9 @@ def main():
             print(f"[SWEEP w_risk={rec['w_risk']}] success={rec['success_rate']:.1f}% collisions={rec['collisions']} timeouts={rec['timeouts']} median_clearance={rec['median_min_clearance_m']:.2f} m")
         print(f"[SWEEP] best w_risk={sweep['best_w_risk']}")
 
-# 08.2 SCRIPT EXECUTION GUARD - - -
+    if visualizer:
+        visualizer.shutdown()
+
+# 09.2 SCRIPT EXECUTION GUARD - - -
 if __name__ == "__main__":
     main()
